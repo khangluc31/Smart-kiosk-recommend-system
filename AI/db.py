@@ -27,10 +27,22 @@ class Database:
     def __exit__(self, *exc):
         self.close()
 
+    def rollback(self):
+        """Gỡ transaction lỗi. Nếu không, một câu SQL lỗi làm mọi câu sau đều báo
+        'current transaction is aborted' cho tới khi khởi động lại backend."""
+        try:
+            self.conn.rollback()
+        except psycopg2.Error:
+            pass
+
     def _all(self, sql, params=None):
-        with self.conn.cursor() as cur:
-            cur.execute(sql, params)
-            return cur.fetchall()
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(sql, params)
+                return cur.fetchall()
+        except psycopg2.Error:
+            self.rollback()
+            raise
 
     def _one(self, sql, params=None):
         rows = self._all(sql, params)
@@ -47,7 +59,9 @@ class Database:
         rows = self._all("""
             SELECT m.id, m.cat_id, m.name, COALESCE(m.description, ''), m.price,
                    m.available, m.is_hotsell, m.is_bestsell, m.is_seasonal, m.is_combo,
-                   s.num_sold
+                   s.num_sold,
+                   -- to_jsonb: DB cũ chưa có cột ảnh thì trả NULL thay vì lỗi
+                   to_jsonb(m) ->> 'image_name', to_jsonb(m) ->> 'image_url'
             FROM meals m JOIN meal_stats s ON s.meal_id = m.id
             ORDER BY m.id
         """)
@@ -56,6 +70,7 @@ class Database:
                 "cat_id": r[1], "name": r[2], "description": r[3], "price": float(r[4]),
                 "available": r[5], "is_hotsell": r[6], "is_bestsell": r[7],
                 "is_seasonal": r[8], "is_combo": r[9], "num_sold": int(r[10]),
+                "image_name": r[11], "image_url": r[12],
             }
             for r in rows
         }

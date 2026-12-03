@@ -1,6 +1,8 @@
 
+import hashlib
 import os
 import re
+import traceback
 import threading
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
@@ -12,7 +14,11 @@ from decide import MODEL_DIR, RecommendationPipeline
 from pathlib import Path
 from fastapi.responses import FileResponse
 import edge_tts
+import asyncio
 BASE_DIR = Path(__file__).resolve().parent
+TTS_DIR = BASE_DIR / "tts_cache"          # mp3 do Edge-TTS tạo, dùng lại cho lần sau
+TTS_VOICE = os.getenv("TTS_VOICE", "vi-VN-HoaiMyNeural")
+TTS_LOCKS = {}
 NER_PATH = os.getenv("NER_PATH", os.path.join(MODEL_DIR, "ner_model"))
 IMAGE_TEMPLATE = os.getenv("KFC_IMAGE_URL")      
 STATE = {}
@@ -84,9 +90,13 @@ def emoji(name):
 
 
 def image_url(m):
+    """Ưu tiên link menu.py đã lưu (link KFC hoặc ảnh tải về /menu-images/...);
+    chưa có thì ghép từ mã ảnh theo KFC_IMAGE_URL."""
+    if m.get("image_url"):
+        return m["image_url"]
     if IMAGE_TEMPLATE and m.get("image_name"):
         return IMAGE_TEMPLATE.replace("{name}", m["image_name"])
-    return m.get("image_url")
+    return None
 
 
 def meal_out(meal_id, quantity=None):
@@ -197,8 +207,16 @@ def session(body: SessionIn):
     if phone and not re.fullmatch(r"(0|\+84)\d{9}", phone):
         raise HTTPException(400, "Số điện thoại không hợp lệ")
     transcript = to_transcript(body.answers)
-    with LOCK:
-        r = STATE["pipe"].start_session(transcript, name or None, phone or None)
+    try:
+        with LOCK:
+            r = STATE["pipe"].start_session(transcript, name or None, phone or None)
+    except Exception as e:
+        # In traceback ra terminal uvicorn và gửi tên lỗi về kiosk để biết lỗi ở đâu
+        traceback.print_exc()
+        rollback = getattr(STATE["db"], "rollback", None)
+        if rollback:
+            rollback()
+        raise HTTPException(500, f"Lỗi khi gợi ý món: {type(e).__name__}: {e}")
     return {"session_id": r["session_id"], "route": r["route"], "is_regular": r["is_regular"],
             "budget": r["budget"], "unwant": r["unwant"], "transcript": transcript,
             "meals": [meal_out(m) for m in r["top"]]}
@@ -256,8 +274,23 @@ def checkout(body: CartIn):
 
 @app.get("/api/tts")
 async def text_to_speech(text: str):
-    file_name = f"temp_{hash(text)}.mp3"
-    if not os.path.exists(file_name):
-        communicate = edge_tts.Communicate(text, "vi-VN-HoaiMyNeural")
-        await communicate.save(file_name)
-    return FileResponse(file_name, media_type="audio/mpeg")
+    """Đọc câu bằng Edge-TTS (giọng vi-VN-HoaiMyNeural). File mp3 được lưu trong AI/tts_cache
+    theo md5 của câu (hash() của Python đổi mỗi lần chạy nên trước đây cứ sinh temp_*.mp3 mới)."""
+    text = text.strip()[:500]
+    if not text:
+        raise HTTPException(400, "Thiếu nội dung cần đọc")
+    TTS_DIR.mkdir(exist_ok=True)
+    key = hashlib.md5(f"{TTS_VOICE}|{text}".encode("utf-8")).hexdigest()
+    path = TTS_DIR / f"{key}.mp3"
+    lock = TTS_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:                       # 2 request cùng câu không ghi đè file của nhau
+        if not path.exists():
+            tmp = path.with_suffix(".part")
+            try:
+                await edge_tts.Communicate(text, TTS_VOICE).save(str(tmp))
+                os.replace(tmp, path)          # ghi xong mới đổi tên -> không bao giờ phát file dở
+            except Exception as e:
+                tmp.unlink(missing_ok=True)
+                print(f"TTS lỗi: {type(e).__name__}: {e}")
+                raise HTTPException(503, "Không tạo được giọng đọc (Edge-TTS cần Internet)")
+    return FileResponse(path, media_type="audio/mpeg")
