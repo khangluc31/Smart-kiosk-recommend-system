@@ -8,7 +8,7 @@ FEATURES = [
     "has_budget", "price_over_budget", "over_budget",
     "log_num_buy", "times_ordered_before", "in_fav_meal", "in_fav_cat", "in_recent",
     "hour_bucket", "is_weekend",
-    "sim_sentence", "max_sim_want", "max_sim_unwant",
+    "sim_sentence", "max_sim_want", "max_sim_unwant", "max_sim_unwant"
 ]
 
 
@@ -16,9 +16,10 @@ def _cos(a, b):
     return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
 
 
-def build_features(candidates, scores, source, meals, user, text_ctx=None, meal_vecs=None):
+def build_features(candidates, scores, source, meals, user, text_ctx=None, meal_vecs=None, want_match=None):
     text_ctx = text_ctx or {}
     meal_vecs = meal_vecs or {}
+    want_match = want_match or {}
     budget = user.get("budget")
     fav_meal, fav_cat = set(user["fav_meal"]), set(user["fav_cat"])
     recent = set(user["recent_meal"])
@@ -40,7 +41,7 @@ def build_features(candidates, scores, source, meals, user, text_ctx=None, meal_
             np.log1p(user["num_buy"]), user["meal_orders"].get(m, 0),
             float(m in fav_meal), float(meal["cat_id"] in fav_cat), float(m in recent),
             user["hour_bucket"], float(user["weekday"] >= 5),
-            sim_sent, sim_want, sim_unwant,
+            sim_sent, sim_want, sim_unwant, want_match.get(m, 0.0),
         ])
     return np.array(rows, dtype=float).reshape(-1, len(FEATURES))
 
@@ -62,6 +63,9 @@ class Ranker:
         return self
 
     def rank(self, candidates, X, k=5):
+        if self.booster is not None and self.booster.num_feature() != X.shape[1]:
+            raise RuntimeError(f"ranker.txt has {self.booster.num_feature()} features, code builds "
+                               f"{X.shape[1]}: rerun python3 train_model.py recsys")
         if self.booster is None or len(candidates) == 0:
             return list(candidates[:k]), [None] * min(k, len(candidates))
         pred = self.booster.predict(X)

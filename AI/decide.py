@@ -1,12 +1,8 @@
-
-
 import os
 import pickle
 import sys
 from datetime import datetime
-
 import numpy as np
-
 import ilp
 from db import Database
 from item2vec import Item2Vec
@@ -15,10 +11,10 @@ from ids import create_user_id
 from ranker import Ranker, build_features
 from regular import TwoTowerRecommender, hour_bucket
 from unregular import linUCB
-
-REGULAR_THRESHOLD = 11        # >= 11 đơn = khách quen -> two tower
-TOP_K_RETRIEVE = 20           # số ứng viên đưa cho ranker
-TOP_K_SHOW = 5                # số món hiển thị cho khách
+import want as wantlib
+REGULAR_THRESHOLD = 11        
+TOP_K_RETRIEVE = 20           
+TOP_K_SHOW = 5               
 MODEL_DIR = os.getenv("MODEL_DIR", "models")
 TWO_TOWER_PATH = os.path.join(MODEL_DIR, "two_tower.pt")
 LINUCB_PATH = os.path.join(MODEL_DIR, "linucb.pkl")
@@ -26,19 +22,13 @@ RANKER_PATH = os.path.join(MODEL_DIR, "ranker.txt")
 ITEM2VEC_PATH = os.path.join(MODEL_DIR, "item2vec.pkl")
 
 
-# --------------------------------------------------------------------------- #
-# Vector bối cảnh x cho LinUCB — DÙNG CHUNG cho warm start và lúc phục vụ
-# --------------------------------------------------------------------------- #
+
 N_CONTEXT = 10
 
 
 def make_x(ts, budget=None, has_account=False):
-    """
-    [1, trưa, chiều, tối, khuya, cuối tuần, có ngân sách, log(ngân sách)/13, ngân sách<100k, có tài khoản]
-    (sáng là mốc nên không có cột riêng)
-    """
     local = ts.astimezone(VN_TZ)
-    hb = hour_bucket(local.hour)                     # cùng hàm với two tower (regular.py)
+    hb = hour_bucket(local.hour)                    
     return np.array([
         1.0,
         float(hb == 1), float(hb == 2), float(hb == 3), float(hb == 4),
@@ -51,15 +41,12 @@ def make_x(ts, budget=None, has_account=False):
 
 
 def to_two_tower_user(feats, ts):
-    """features.user_features -> dict cho two tower, khung giờ theo hour_bucket của regular.py."""
     user = dict(feats)
     user["hour_bucket"] = hour_bucket(ts.astimezone(VN_TZ).hour)
     return user
 
 
-# --------------------------------------------------------------------------- #
-# Lưu / tải LinUCB kèm danh sách món (arm số mấy là món nào)
-# --------------------------------------------------------------------------- #
+
 def save_linucb(model, meal_ids, path=LINUCB_PATH):
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     with open(path, "wb") as f:
@@ -67,7 +54,6 @@ def save_linucb(model, meal_ids, path=LINUCB_PATH):
 
 
 def load_linucb(meal_ids, path=LINUCB_PATH):
-    """Menu đổi: món cũ giữ A, b đã học; món mới bắt đầu từ cold start (A = I, b = 0)."""
     if not os.path.exists(path):
         return None
     with open(path, "rb") as f:
@@ -85,7 +71,6 @@ def load_linucb(meal_ids, path=LINUCB_PATH):
 
 
 def linucb_history(orders, arm_of):
-    """Đơn cũ -> history cho linUCB.warm_start: [(x, [arm đã mua]), ...]"""
     history = []
     for o in orders:
         arms = [arm_of[m] for m, _ in o["items"] if m in arm_of]
@@ -95,17 +80,14 @@ def linucb_history(orders, arm_of):
     return history
 
 
-# --------------------------------------------------------------------------- #
-# Hiểu câu nói: nhận được cả context_processing (của bạn) lẫn ContextProcessor
-# --------------------------------------------------------------------------- #
 def understand(cp, text):
     out = {"budget": None, "want_text": [], "unwant_text": [],
            "sentence": None, "want": [], "unwant": []}
     if cp is None or not text:
         return out
-    if hasattr(cp, "process"):                                   # ContextProcessor
+    if hasattr(cp, "process"):                                
         return {**out, **cp.process(text)}
-    if hasattr(cp, "context_extraction"):                        # context_processing của bạn
+    if hasattr(cp, "context_extraction"):                      
         cp.context_extraction(text)
 
         def np_vec(t):
@@ -123,10 +105,6 @@ def understand(cp, text):
         )
     return out
 
-
-# --------------------------------------------------------------------------- #
-# Pipeline
-# --------------------------------------------------------------------------- #
 class RecommendationPipeline:
     def __init__(self, db, context_processor=None):
         self.db = db
@@ -135,21 +113,22 @@ class RecommendationPipeline:
         self.meal_ids = list(self.meals)
         self.arm_of = {m: a for a, m in enumerate(self.meal_ids)}
         self.menu_model = ilp.MenuModel.from_db(db, self.meals)
+        self.categories = db.get_category_names()
 
         self.two_tower = (TwoTowerRecommender.load(TWO_TOWER_PATH, self.meals)
                           if os.path.exists(TWO_TOWER_PATH) else None)
         self.linucb = load_linucb(self.meal_ids)
-        if self.linucb is None:                       # chưa có -> warm start từ lịch sử rồi lưu
+        if self.linucb is None:                       
             self.linucb = linUCB(len(self.meal_ids), N_CONTEXT, alpha=1.0)
             self.linucb.warm_start(linucb_history(db.get_orders(), self.arm_of))
             save_linucb(self.linucb, self.meal_ids)
-        self.item2vec = (Item2Vec.load(ITEM2VEC_PATH)    # món hay đi cùng giỏ -> best_fit của ILP3
+        self.item2vec = (Item2Vec.load(ITEM2VEC_PATH)    
                          if os.path.exists(ITEM2VEC_PATH) else None)
-        self.ranker = Ranker.load(RANKER_PATH)        # chưa train -> giữ thứ tự retrieval
-        self.meal_vecs = {}                           # vector món cho ranker (khi có model embedding)
-        self._sessions = {}                           # session_id -> bối cảnh để update / ILP
+        self.ranker = Ranker.load(RANKER_PATH)        
+        self.meal_vecs = (context_processor.embed_meals(self.meals)
+                          if hasattr(context_processor, "embed_meals") else {})
+        self._sessions = {}                         
 
-    # ---------------- bước 1: gợi ý ban đầu ----------------
     def start_session(self, transcript="", name=None, phone=None, now=None):
         now = now or datetime.now(VN_TZ)
         user_id = create_user_id(name, phone) if name and phone else None
@@ -158,6 +137,8 @@ class RecommendationPipeline:
 
         text = understand(self.cp, transcript)
         budget = text["budget"]
+        want_items = wantlib.split_items(text["want_text"] or wantlib.want_from_transcript(transcript))
+        text["unwant_text"] = wantlib.clean_unwant(text["unwant_text"], want_items)
         session_id, _ = self.db.create_session(user_id, transcript, budget)
 
         history = self.db.get_orders(user_id=user_id) if user_id else []
@@ -176,12 +157,16 @@ class RecommendationPipeline:
             cand = [self.meal_ids[a] for a in arms]
             scores = [float(s) for s in arm_scores]
 
-        # bỏ món hết hàng và món chứa thứ khách không muốn, giữ top 20
-        kept = [(m, s) for m, s in zip(cand, scores)
-                if ilp.meal_allowed(self.menu_model, m, banned)][:TOP_K_RETRIEVE]
-        cand, scores = [m for m, _ in kept], [s for _, s in kept]
+        allowed = [(m, s) for m, s in zip(cand, scores)
+                   if self.meals[m]["price"] > 0 and ilp.meal_allowed(self.menu_model, m, banned)]
+        in_budget = [(m, s) for m, s in allowed if not budget or self.meals[m]["price"] <= budget]
+        allowed = in_budget or sorted(allowed, key=lambda x: self.meals[x[0]]["price"])
 
-        X = build_features(cand, scores, source, self.meals, user, text, self.meal_vecs)
+        ids = [m for m, _ in allowed]
+        want_match = wantlib.want_scores(self.menu_model, ids, want_items, self.categories)
+        cand, scores = wantlib.union_candidates(ids, dict(allowed), want_match, TOP_K_RETRIEVE)
+
+        X = build_features(cand, scores, source, self.meals, user, text, self.meal_vecs, want_match)
         top, top_scores = self.ranker.rank(cand, X, k=TOP_K_SHOW)
         self.db.log_recommendations(session_id, "initial", source, top, top_scores)
 
@@ -191,10 +176,10 @@ class RecommendationPipeline:
         }
         return {"session_id": session_id, "user_id": user_id, "route": source,
                 "is_regular": is_regular, "budget": budget, "unwant": text["unwant_text"],
+                "want": want_items,
                 "candidates": cand, "top": top,
                 "top_names": [self.meals[m]["name"] for m in top]}
 
-    # ---------------- bước 2: khách chọn món -> ILP ----------------
     def plan_cart(self, session_id, cart):
         """cart = [(meal_id, qty)] hoặc [{"meal_id", "qty", "choices": {group_id: [item_id]}}]"""
         info = self._sessions.get(session_id, {})
@@ -210,7 +195,6 @@ class RecommendationPipeline:
         result["messages"] = ilp.describe(result)
         return result
 
-    # ---------------- bước 3: đặt đơn -> lưu + LinUCB học ----------------
     def checkout(self, session_id, items):
         """items = [(meal_id, qty)]"""
         info = self._sessions.pop(session_id, {})
@@ -224,23 +208,17 @@ class RecommendationPipeline:
             save_linucb(self.linucb, self.meal_ids)
         return order_id
 
-
-# --------------------------------------------------------------------------- #
-# Offline: train two tower + warm start LinUCB
-# --------------------------------------------------------------------------- #
 def train_all(db=None):
-    """Train + đánh giá mọi mô hình gợi ý: logic nằm ở train.py (python train.py)."""
-    import train
-    train.main()
-
-
+    import train_model
+    sys.argv = ["train_model.py", "recsys"]
+    train_model.main()
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "demo"
     with Database() as db:
         if cmd == "train":
             train_all(db)
         else:
-            pipe = RecommendationPipeline(db)                 # truyền context_processing() khi có NER
+            pipe = RecommendationPipeline(db)               
             r = pipe.start_session("cho mình 1 phần, tầm 120k")
             print(r["route"], r["budget"], r["top_names"])
             plan = pipe.plan_cart(r["session_id"], [(r["top"][0], 1)])

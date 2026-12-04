@@ -25,7 +25,7 @@ class context_processing:
             self.model_name, 
             num_labels=5, 
             ignore_mismatched_sizes=True
-        )
+        ).to(self.device).eval()
         self.id2lb={0 : "O", 1 : "B-want", 2 : "B-unwant", 3 : "I-want", 4: "I-unwant" }
     def context_extraction(self,text):
         self.wanted = []
@@ -37,6 +37,7 @@ class context_processing:
         
         inputs=self.tokenizer(text,return_offsets_mapping=True, return_tensors="pt")
         offset_mapping=inputs.pop("offset_mapping")[0]
+        inputs={k: v.to(self.device) for k, v in inputs.items()}
         with torch.no_grad():
             outputs=self.model(**inputs,output_hidden_states=True)
             logits=outputs.logits[0]
@@ -153,7 +154,3 @@ class context_processing:
         if t is None:
             return None
         return t.detach().cpu().numpy() if hasattr(t, "detach") else np.asarray(t)
-
-
-
-

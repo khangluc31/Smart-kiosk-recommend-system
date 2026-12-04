@@ -12,8 +12,7 @@ import torch
 
 MODEL_DIR = os.getenv("MODEL_DIR", "models")
 NER_DIR = os.getenv("NER_PATH", os.path.join(MODEL_DIR, "ner_model"))
-TRAIN_DIR = os.getenv("NER_DATA_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Train"))
-NER_TEST_FILE = os.path.join(TRAIN_DIR, "ner_test.jsonl")
+
 LABELS = {0: "O", 1: "B-want", 2: "B-unwant", 3: "I-want", 4: "I-unwant"}
 LABEL2ID = {v: k for k, v in LABELS.items()}
 CONT = {LABEL2ID["B-want"]: LABEL2ID["I-want"], LABEL2ID["B-unwant"]: LABEL2ID["I-unwant"]}
@@ -27,6 +26,7 @@ def set_seed(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
+
 
 def parse_marked_line(line):
     tokens, labels = [], []
@@ -335,6 +335,8 @@ def train_ner(args):
         r = cp.process(text)
         print(f"  {text!r}\n     want={r['want_text']}  unwant={r['unwant_text']}  budget={r['budget']}")
 
+
+
 class Recall:
     def __init__(self):
         self.hit = self.total = 0
@@ -364,16 +366,19 @@ def baskets_of(orders):
 
 
 def load_db():
+    import ilp
     from db import Database
     with Database() as db:
         meals = db.get_meals()
+        menu_model = ilp.MenuModel.from_db(db, meals)
+        categories = db.get_category_names()
         orders = sorted(db.get_orders(), key=lambda o: o["created_at"])
         try:
             transcripts = dict(db._all("SELECT id::text, transcript FROM sessions "
                                        "WHERE transcript IS NOT NULL AND transcript <> ''"))
         except Exception:  # noqa: BLE001
             transcripts = {}
-    return meals, orders, transcripts
+    return meals, orders, transcripts, menu_model, categories
 
 
 def guest_queries(orders, meals):
@@ -418,12 +423,14 @@ class TextContext:
         self.cp, self.transcripts, self.cache = cp, transcripts, {}
 
     def __call__(self, q):
-        if self.cp is None:
-            return None
         sid = q["order"]["session_id"]
         if sid not in self.cache:
+            import want
             from decide import understand
-            self.cache[sid] = understand(self.cp, self.transcripts.get(sid, ""))
+            transcript = self.transcripts.get(sid, "")
+            text = understand(self.cp, transcript)
+            text["want_items"] = want.split_items(text["want_text"] or want.want_from_transcript(transcript))
+            self.cache[sid] = text
         return self.cache[sid]
 
 
@@ -437,15 +444,20 @@ class Retriever:
     def is_regular(self, q):
         return self.two_tower is not None and q["user"]["num_buy"] >= self.threshold
 
-    def __call__(self, q, k=None):
-        k = k or self.k
+    def full(self, q):
         user = self.to_user(q["user"], q["ts"])
+        n = len(self.meal_ids)
         if self.is_regular(q):
-            ids, scores = self.two_tower.recommend(user, k=k, only_available=False)
+            ids, scores = self.two_tower.recommend(user, k=n, only_available=False)
             return list(ids), [float(s) for s in scores], "two_tower", user
         x = self.make_x(q["ts"], q["user"]["budget"], has_account=q["order"]["user_id"] is not None)
-        arms, scores = self.linucb.select_arm(k, np.tile(x, (len(self.meal_ids), 1)))
+        arms, scores = self.linucb.select_arm(n, np.tile(x, (n, 1)))
         return [self.meal_ids[a] for a in arms], [float(s) for s in scores], "linucb", user
+
+    def __call__(self, q, k=None):
+        ids, scores, src, user = self.full(q)
+        k = k or self.k
+        return ids[:k], scores[:k], src, user
 
 
 def train_two_tower(queries, meals, epochs, verbose=True):
@@ -478,13 +490,17 @@ def train_item2vec(orders):
         return None
 
 
-def ranker_groups(qs, retriever, meals, text_ctx, meal_vecs):
+def ranker_groups(qs, retriever, meals, text_ctx, meal_vecs, menu_model, categories):
+    import want
     from ranker import build_features
     out = []
     for q in qs:
-        ids, scores, src, user = retriever(q)
-        X = build_features(ids, scores, src, meals, user, text_ctx(q), meal_vecs)
-        out.append((ids, X, np.array([float(m in q["targets"]) for m in ids])))
+        ids, scores, src, user = retriever.full(q)
+        text = text_ctx(q)
+        match = want.want_scores(menu_model, ids, text["want_items"], categories)
+        cand, sc = want.union_candidates(ids, dict(zip(ids, scores)), match, retriever.k)
+        X = build_features(cand, sc, src, meals, user, text, meal_vecs, match)
+        out.append((cand, X, np.array([float(m in q["targets"]) for m in cand])))
     return out
 
 
@@ -541,12 +557,13 @@ def eval_linucb(retriever, qs, pop, pop_hour, ks):
     print_table("[2] New / guest customers — recall (test)", rows.items(), ks)
 
 
-def eval_ranker(ranker, retriever, q_test, meals, text_ctx, meal_vecs, k_show):
+def eval_ranker(ranker, retriever, q_test, meals, text_ctx, meal_vecs, k_show, menu_model, categories):
     rows = {}
     for name, qs in (("regular", [q for q in q_test if retriever.is_regular(q)]),
                      ("new", [q for q in q_test if not retriever.is_regular(q)])):
         base, ranked = Recall(), Recall()
-        for q, (ids, X, _) in zip(qs, ranker_groups(qs, retriever, meals, text_ctx, meal_vecs)):
+        for q, (ids, X, _) in zip(qs, ranker_groups(qs, retriever, meals, text_ctx, meal_vecs,
+                                                    menu_model, categories)):
             base.add(ids[:k_show], q["targets"])
             ranked.add(ranker.rank(ids, X, k_show)[0], q["targets"])
         rows[f"{name}: retrieval order"] = [base]
@@ -592,7 +609,7 @@ def train_recsys(args):
                         save_linucb)
     from features import VN_TZ, hour_bucket
 
-    meals, orders, transcripts = load_db()
+    meals, orders, transcripts, menu_model, categories = load_db()
     if len(orders) < 50:
         raise SystemExit(f"Only {len(orders)} orders in the database — need order data before training.")
     meal_ids = list(meals)
@@ -633,9 +650,13 @@ def train_recsys(args):
     cp = load_context_processor(args.ner_dir, not args.no_text)
     meal_vecs = cp.embed_meals(meals) if cp is not None and hasattr(cp, "embed_meals") else {}
     text_ctx = TextContext(cp, transcripts)
-    ranker = train_ranker(ranker_groups(q_val, retriever, meals, text_ctx, meal_vecs))
+    n_text = sum(1 for q in q_val if transcripts.get(q["order"]["session_id"]))
+    print(f"  {n_text}/{len(q_val)} val sessions have a transcript")
+    ranker = train_ranker(ranker_groups(q_val, retriever, meals, text_ctx, meal_vecs,
+                                        menu_model, categories))
     if ranker is not None:
-        eval_ranker(ranker, retriever, q_test, meals, text_ctx, meal_vecs, TOP_K_SHOW)
+        eval_ranker(ranker, retriever, q_test, meals, text_ctx, meal_vecs, TOP_K_SHOW,
+                    menu_model, categories)
 
     print("\n[4] Training Item2vec ...")
     i2v = train_item2vec(o_before_test)
@@ -657,14 +678,20 @@ def train_recsys(args):
         i2v_all.save(ITEM2VEC_PATH)
     print(f"Saved to {MODEL_DIR}/ (LinUCB alpha = {alpha})")
 
+
 def find_ner_data():
     import glob
-    files = sorted(glob.glob(os.path.join(TRAIN_DIR, "*.jsonl")))
-    return [f for f in files if os.path.basename(f) != "ner_test.jsonl"]
+    patterns = [os.getenv("NER_DATA")] if os.getenv("NER_DATA") else \
+        ["data/*.json*", "../Train/*.json*", "Train/*.json*"]
+    for pattern in patterns:
+        files = sorted(f for f in glob.glob(pattern) if f.endswith((".json", ".jsonl")))
+        if files:
+            return files
+    return []
 
 
 def add_ner_args(p):
-    p.add_argument("data", nargs="*", help="NER data files (default: $NER_DATA or data/*.json[l])")
+    p.add_argument("data", nargs="*", help="NER data files (default: $NER_DATA, data/ or ../Train/)")
     p.add_argument("--base-model", default="bert-base-multilingual-cased")
     p.add_argument("--ner-epochs", type=int, default=4, help="maximum; stops early if no improvement")
     p.add_argument("--patience", type=int, default=1)
@@ -716,9 +743,9 @@ def main():
             print("NER data:", ", ".join(args.data))
             train_ner(args)
         elif args.cmd == "ner":
-            raise SystemExit("No NER data found. Pass file paths or put them in data/*.jsonl")
+            raise SystemExit("No NER data found. Pass file paths or put them in ../Train/")
         else:
-            print("No NER data found in data/ -> skipping NER (existing model in "
+            print("No NER data found in data/ or ../Train/ -> skipping NER (existing model in "
                   f"{args.ner_dir} is used if present)")
     if args.cmd in ("recsys", "all"):
         print("\n" + "=" * 30, "RECOMMENDATION", "=" * 30)
