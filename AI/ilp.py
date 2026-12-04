@@ -32,7 +32,70 @@ def build_data(model, cart, budget=None, unwant_texts=(), fit_scores=None):
         "chosen": chosen, "composition": composition, "price_set": price_set,
         "customer_choice_set": customer_choice_set, "feasible_set": feasible_set,
         "upsell_set": upsell_set, "score_set": score_set, "budget": budget,
+        "exact": exact_data(model, chosen, feasible_set),
     }
+
+
+
+def _provides(model, j):
+    out = Counter()
+    for u in model.fixed[j]:
+        out[u["exact"]] += u["qty"]
+    for g in model.groups[j]:
+        if g["min"] > 0:
+            for e in {o["exact"] for o in g["options"]}:
+                out[e] += g["min"]
+    return out
+
+
+def exact_data(model, chosen, feasible_set):
+    demand = Counter()
+    for j, n in chosen.items():
+        for u in model.fixed[j]:
+            demand[u["exact"]] += u["qty"] * n
+    fixed, groups = {}, {}
+    for j in feasible_set:
+        fixed[j] = Counter()
+        for u in model.fixed[j]:
+            fixed[j][u["exact"]] += u["qty"]
+        groups[j] = [(g["min"], sorted({o["exact"] for o in g["options"]}))
+                     for g in model.groups[j] if g["min"] > 0]
+    return {"demand": demand, "fixed": fixed, "groups": groups}
+
+
+def _keep_exact(prob, x, exact):
+    if not exact:
+        return
+    need = exact["demand"]
+    supply = {e: [] for e in need}
+    for j in x:
+        for e, q in exact["fixed"][j].items():
+            if e in supply:
+                supply[e].append(q * x[j])
+        for gi, (gmin, opts) in enumerate(exact["groups"][j]):
+            hit = [e for e in opts if e in supply]
+            if not hit:
+                continue
+            y = {e: pulp.LpVariable(f"y_{j}_{gi}_{k}", lowBound=0, cat="Integer")
+                 for k, e in enumerate(hit)}
+            prob += pulp.lpSum(y.values()) <= gmin * x[j]
+            for e, v in y.items():
+                supply[e].append(v)
+    for e, n in need.items():
+        prob += pulp.lpSum(supply[e]) >= n
+
+
+def absorbed(model, chosen, result):
+    removed = [(j, n - result.get(j, 0)) for j, n in chosen.items() if n > result.get(j, 0)]
+    new = {j: _provides(model, j) for j, n in result.items() if n > chosen.get(j, 0)}
+    out = {}
+    for j, n in removed:
+        exacts = {u["exact"] for u in model.fixed[j]}
+        host = next((k for k, prov in new.items() if exacts & set(prov)), None)
+        if host is not None:
+            name = model.meals[j]["name"]
+            out.setdefault(host, []).append(f"{n}× {name}" if n > 1 else name)
+    return out
 
 
 def build_upsell(model, feasible_set, chosen, fit_scores=None, min_fit=None):
@@ -61,13 +124,14 @@ def build_upsell(model, feasible_set, chosen, fit_scores=None, min_fit=None):
     return upsell_set, score_set
 
 
-def optimize_ilp(feasible_set, price_set, composition, customer_choice_set):
+def optimize_ilp(feasible_set, price_set, composition, customer_choice_set, exact=None):
     prob = pulp.LpProblem("optimize_cart", pulp.LpMinimize)
     x = {j: pulp.LpVariable(f"x_{j}", lowBound=0, cat="Integer") for j in feasible_set}
     prob += pulp.lpSum(price_set[j] * x[j] for j in feasible_set)
     for i in customer_choice_set:
         prob += pulp.lpSum(composition[j].get(i, 0) * x[j]
                            for j in feasible_set) == customer_choice_set[i]
+    _keep_exact(prob, x, exact)                       # không được bỏ / đổi món khách chọn
     if not _solve(prob):
         return None
     return {j: int(round(v.value())) for j, v in x.items() if v.value() and v.value() > 0.5}
@@ -75,7 +139,7 @@ def optimize_ilp(feasible_set, price_set, composition, customer_choice_set):
 
 def upsell1(feasible_set, price_set, composition, customer_choice_set,
             combo_set=None, chosen=None, base_cost=None, base_combo_units=0,
-            max_extra_abs=25000, max_extra_ratio=0.3):
+            max_extra_abs=25000, max_extra_ratio=0.3, exact=None):
     allowed = set(feasible_set)
     if combo_set is not None and chosen is not None:
         allowed &= set(combo_set) | set(chosen)                                  
@@ -93,6 +157,7 @@ def upsell1(feasible_set, price_set, composition, customer_choice_set,
             prob += x[j] <= chosen[j]                                            
         prob += pulp.lpSum(sum(composition[j].values()) * x[j]
                            for j in allowed & set(combo_set)) >= base_combo_units + 1   
+    _keep_exact(prob, x, exact)                       # lên combo nhưng vẫn giữ đúng món khách chọn
     if base_cost is not None:
         cap = base_cost + max(max_extra_abs, base_cost * max_extra_ratio)
         prob += pulp.lpSum(price_set[j] * x[j] for j in allowed) <= cap         
@@ -128,7 +193,8 @@ def plan(model, cart, budget=None, unwant_texts=(), scores=None, k_addons=2, fit
     meals = model.meals
     d = build_data(model, cart, budget, unwant_texts, scores)
     original_cost = _cost(d["chosen"], d["price_set"])
-    best = optimize_ilp(d["feasible_set"], d["price_set"], d["composition"], d["customer_choice_set"])
+    best = optimize_ilp(d["feasible_set"], d["price_set"], d["composition"], d["customer_choice_set"],
+                        exact=d["exact"])
     if best is None:                                  
         best = dict(d["chosen"])
     best_cost = _cost(best, d["price_set"])
@@ -137,7 +203,7 @@ def plan(model, cart, budget=None, unwant_texts=(), scores=None, k_addons=2, fit
                            for j, n in best.items() if j in combo_set)
     up = upsell1(d["feasible_set"], d["price_set"], d["composition"], d["customer_choice_set"],
                  combo_set=combo_set, chosen=d["chosen"], base_cost=best_cost,
-                 base_combo_units=base_combo_units)
+                 base_combo_units=base_combo_units, exact=d["exact"])
     upgrade = {"status": "none"}
     if up is not None and up != best:
         gained = Counter()
@@ -146,6 +212,7 @@ def plan(model, cart, budget=None, unwant_texts=(), scores=None, k_addons=2, fit
                 gained[i] += q * n
         gained.subtract(d["customer_choice_set"])
         upgrade = {"status": "ok", "items": _items(up, meals),
+                   "includes": absorbed(model, d["chosen"], up),
                    "cost": _cost(up, d["price_set"]),
                    "extra_cost": _cost(up, d["price_set"]) - best_cost,
                    "gained": {model.class_label[i]: n for i, n in gained.items() if n > 0}}

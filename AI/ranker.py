@@ -8,7 +8,7 @@ FEATURES = [
     "has_budget", "price_over_budget", "over_budget",
     "log_num_buy", "times_ordered_before", "in_fav_meal", "in_fav_cat", "in_recent",
     "hour_bucket", "is_weekend",
-    "sim_sentence", "max_sim_want", "max_sim_unwant", "max_sim_unwant"
+    "sim_sentence", "max_sim_want", "max_sim_unwant", "want_match",
 ]
 
 

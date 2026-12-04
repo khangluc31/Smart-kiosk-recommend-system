@@ -1,11 +1,4 @@
-"""
-item_types.py — gom item theo LOẠI (gà, nước, khoai...).
 
-Khách nói "2 miếng gà, 1 nước" chứ không nói "Gà Giòn Cay + Pepsi (M)".
-ILP vì vậy ràng buộc theo loại, không theo tên item cụ thể.
-Luật xét theo THỨ TỰ: "Burger Gà" -> burger (vì burger đứng trước gà).
-Sửa từ khoá cho khớp tên món trong menu thật nếu thấy phân loại sai.
-"""
 import re
 import unicodedata
 
