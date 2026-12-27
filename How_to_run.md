@@ -1,240 +1,140 @@
-## Run
+# How to run
 
-### 1. Prerequisites
+KBuddy has three parts:
 
-Before running the project, make sure the following tools are installed:
+| Part | Folder | What it does |
+|---|---|---|
+| Database | `Database/` | PostgreSQL: menu, customers, orders |
+| AI backend | `AI/` | FastAPI on port 8000: BERT NER, LinUCB, Two-Tower, LightGBM, Item2Vec, ILP |
+| Frontend | `frontend/` | React + Vite kiosk screens on port 5173 |
 
-- Python 3.10+ (with a compatible PyTorch environment)
-- PostgreSQL
-- Node.js and npm
-- Git
-- A Python virtual environment (recommended)
+Follow the steps in order: the database must be filled before the recommendation models are trained, and the models should be trained before the backend starts.
 
-The project consists of three main components:
+## 1. Requirements
 
-- **Database:** PostgreSQL for menu data, customer information, and purchase history.
-- **AI Backend:** FastAPI, BERT NER, LinUCB, Two-Tower, LightGBM, Item2Vec, and ILP.
-- **Frontend:** React and Vite.
+- Python 3.10+
+- PostgreSQL **15+** (`schema.sql` uses `NULLS NOT DISTINCT`)
+- Node.js 18+ and npm
+- Chrome or Edge, if you want to answer by voice
+- A GPU is only useful for training BERT NER. Everything else trains on CPU in under a minute.
 
-### 2. Clone the Repository
+## 2. Get the code and install the Python packages
 
 ```bash
 git clone https://github.com/khangluc31/Smart-kiosk-recommend-system.git
 cd Smart-kiosk-recommend-system
-```
 
-The root directory can be renamed. However, the commands below assume they are executed from the specified subdirectories.
-
-### 3. Set Up the Python Environment
-
-Create and activate a virtual environment from the project root:
-
-```bash
 python3 -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+
+pip install numpy pandas scikit-learn torch transformers accelerate
+pip install lightgbm faiss-cpu "pulp<4"
+pip install fastapi uvicorn psycopg2-binary requests
 ```
 
-Install the required Python dependencies:
+Keep the quotes around `"pulp<4"`. PuLP 4 removed the solver API that `AI/ilp.py` uses, so the cart steps fail with it.
+
+Activate the virtual environment again in every new terminal that runs Python.
+
+## 3. Create the database
 
 ```bash
-pip install numpy pandas scipy scikit-learn
-pip install torch transformers accelerate
-pip install lightgbm faiss-cpu
-pip install fastapi uvicorn pydantic
-pip install psycopg2-binary requests
-pip install edge-tts pygame sounddevice faster-whisper
-pip install pulp python-dotenv
-```
-
-Additional dependencies may be required depending on the environment and the current implementation.
-
-For reproducibility, a pinned `requirements.txt` is recommended.
-
-### 4. Set Up PostgreSQL
-
-**Important: The database must be initialized before training the recommendation models.**
-
-Create the PostgreSQL database:
-
-```bash
-psql -U postgres -d postgres
-```
-
-```sql
-CREATE DATABASE recsys_db;
-```
-
-Exit PostgreSQL:
-
-```sql
-\q
-```
-
-Import the database schema:
-
-```bash
+psql -U postgres -c "CREATE DATABASE recsys_db"
 psql -U postgres -d recsys_db -f Database/schema.sql
 ```
 
-Update the database credentials in the relevant Python configuration files.
+**Warning:** `schema.sql` drops all existing tables, including their data, and creates them again.
 
-For example:
+The Python scripts read the connection from environment variables:
 
-```python
-DB_CONFIG = {
-    "dbname": "recsys_db",
-    "user": "postgres",
-    "password": "YOUR_POSTGRESQL_PASSWORD",
-    "host": "localhost",
-    "port": "5432",
-}
+| Variable | Default |
+|---|---|
+| `DB_NAME` | `recsys_db` |
+| `DB_USER` | `postgres` |
+| `DB_PASSWORD` | `123456` |
+| `DB_HOST` | `localhost` |
+| `DB_PORT` | `5432` |
+
+If your password is different, set it in each terminal that runs Python. There is no need to edit the code. A `.env` file is not read.
+
+```bash
+export DB_PASSWORD="your_password"          # macOS / Linux
+$env:DB_PASSWORD = "your_password"          # Windows PowerShell
 ```
 
-Replace `YOUR_POSTGRESQL_PASSWORD` with your own PostgreSQL password.
-
-If environment variables are supported, using a local `.env` file is recommended instead of storing the password directly in the source code.
-
-Next, populate the database:
+## 4. Load the menu and the sample customers
 
 ```bash
 cd Database
-
-python3 menu.py
-python3 dummy.py
-```
-
-- `menu.py`: Retrieves KFC menu data through the KFC Vietnam menu API and inserts it into PostgreSQL.
-- `dummy.py`: Generates synthetic user profiles and purchase history for development and testing.
-
-**Note:** The generated purchase history is synthetic and should not be treated as real customer behavior.
-
-Return to the project root:
-
-```bash
+python menu.py
+python dummy.py
 cd ..
 ```
 
-### 5. Train the BERT NER Model
+- `menu.py` downloads the KFC Vietnam menu, so it needs Internet access.
+- `dummy.py` creates 200 synthetic customers and about 2,500 orders. It **deletes existing customers, sessions and orders** first, but keeps the menu.
+- `dummy.py` also writes `Database/dummy_users.csv`. Use a name and phone number from this file to log in at the kiosk. Customers with 11 or more orders (`n_orders`) are treated as regulars.
 
-BERT NER is trained separately from the recommendation models.
+## 5. Train the models
 
-Its purpose is to identify:
+All training is in `AI/train_model.py`. Run it from the `AI/` folder.
 
-- `want`: Food items customers want to order.
-- `unwant`: Food items or ingredients customers want to avoid.
+### 5.1 BERT NER (what the customer wants and wants to avoid)
 
-The model uses BIO token classification with five labels:
+If you already have a trained model, copy it to `AI/models/ner_model/` and skip to 5.2. The folder must contain the weights (`model.safetensors`) as well as `config.json`, `tokenizer.json` and `tokenizer_config.json`.
 
-```python
-LABELS = {
-    0: "O",
-    1: "B-want",
-    2: "B-unwant",
-    3: "I-want",
-    4: "I-unwant",
-}
-```
-
-The training datasets are stored in the `Train/` directory.
-
-To train the model:
-
-1. Collect the relevant JSONL training files from `Train/`.
-2. Upload the training script, datasets, and required supporting modules (including `context.py` when needed) to Kaggle or Google Colab, or train locally.
-3. Train the BERT NER model using the combined training dataset.
-4. Download the resulting model directory.
-
-Example local command:
+To train it:
 
 ```bash
 cd AI
-
-python3 train_ner.py \
-    ../Train/your_training_dataset.jsonl \
-    --out models/ner_model \
-    --epochs 4
+python train_model.py ner ../Train/kfc_vietnam_bio_50000.jsonl ../Train/extra_ner.jsonl --test ../Train/ner_test.jsonl
 ```
 
-Multiple training datasets can be provided as separate positional arguments if supported by the trainer.
+- The first run downloads `bert-base-multilingual-cased` from Hugging Face.
+- Use a GPU for the full run, for example on Kaggle or Google Colab. Upload `train_model.py`, `context.py` and the three files in `Train/`, then copy the resulting `models/ner_model/` folder back into `AI/models/`.
+- For a quick check that training works, add `--max-train 500 --ner-epochs 1 --ner-dir /tmp/ner_test`. The separate `--ner-dir` avoids overwriting a good model.
+- Name the training files as shown. Without file names the script uses every file in `Train/`, including the test set `ner_test.jsonl`, and the test score is then meaningless.
 
-The expected output is:
-
-```text
-AI/
-└── models/
-    └── ner_model/
-        ├── config.json
-        ├── model.safetensors
-        ├── tokenizer_config.json
-        └── ...
-```
-
-The model is based on `bert-base-multilingual-cased` and evaluated using entity-level Precision, Recall, and F1-score.
-
-### 6. Train the Recommendation Models
-
-After populating PostgreSQL, train the recommendation models.
-
-From the `AI/` directory:
+### 5.2 Recommendation models
 
 ```bash
-python3 train.py
+python train_model.py recsys
 ```
 
-This script trains and evaluates:
-
-| Model | Purpose | Evaluation |
-|---|---|---|
-| LinUCB | Recommendations for new customers | Recall@5, Recall@20 |
-| Two-Tower | Personalized retrieval for returning customers | Recall@5, Recall@20 |
-| LightGBM | Ranking retrieved candidates | Recall@5 |
-| Item2Vec | Complementary item recommendations | Recall@1, Recall@3 |
-
-The models are saved in the `models/` directory.
-
-Expected structure:
+This trains Two-Tower, LinUCB, LightGBM and Item2Vec, and prints the recall of each. Afterwards `AI/models/` should contain:
 
 ```text
-AI/
-└── models/
-    ├── ner_model/
-    ├── linucb.pkl
-    ├── two_tower.pt
-    ├── ranker.txt
-    └── item2vec.pkl
+models/
+├── ner_model/       from 5.1
+├── two_tower.pt
+├── linucb.pkl
+├── ranker.txt
+└── item2vec.pkl
 ```
 
-If BERT NER was trained on Kaggle or Google Colab, copy its exported `ner_model/` directory into `AI/models/`.
+Run this step again whenever you reload the menu or the sample customers, because the models are tied to the meal IDs in the database.
 
-**Important:** If the database is rebuilt or meal IDs change, retraining the recommendation models may be necessary to ensure compatibility between the trained models and the current database.
+## 6. Start the backend
 
-### 7. Run the FastAPI Backend
-
-From the `AI/` directory, start the backend:
+From the `AI/` folder:
 
 ```bash
 uvicorn api:app --host 127.0.0.1 --port 8000
 ```
 
-The backend will be available at:
+Check http://127.0.0.1:8000/api/health. When everything is loaded it returns:
 
-```text
-http://127.0.0.1:8000
+```json
+{"ok": true, "meals": 100, "two_tower": true, "item2vec": true, "ner": true}
 ```
 
-Interactive API documentation:
+The number of meals depends on the current KFC menu. The backend also starts without the NER model (`"ner": false`), but then it ignores the budget and the food to avoid.
 
-```text
-http://127.0.0.1:8000/docs
-```
+API documentation: http://127.0.0.1:8000/docs
 
-Make sure PostgreSQL is running and that the trained model files are in their expected locations.
+## 7. Start the frontend
 
-### 8. Run the React Frontend
-
-Open another terminal.
-
-From the project root:
+In a second terminal, from the project root:
 
 ```bash
 cd frontend
@@ -242,36 +142,41 @@ npm install
 npm run dev
 ```
 
-Open the local URL displayed by Vite, usually:
+Open http://localhost:5173. Vite forwards `/api` to `http://127.0.0.1:8000`, so no configuration is needed when both run on the same machine.
 
-```text
-http://localhost:5173
-```
-
-The frontend communicates with the FastAPI backend through the `/api` endpoints.
-
-If required, configure the backend URL in `frontend/.env.local`:
+If the backend runs somewhere else, create `frontend/.env.local`:
 
 ```dotenv
-VITE_API_URL=http://127.0.0.1:8000
+VITE_API_URL=http://192.168.1.10:8000
 ```
 
-Do not place database passwords or other secrets in frontend environment variables.
+## 8. Try it
 
-### 9. Important Notes
+1. Choose **Gợi ý cho tôi**, then log in with a customer from `Database/dummy_users.csv`, or order without logging in.
+2. Answer the four questions, for example `gà rán, pepsi` / `khoai tây` / `2 người` / `200 nghìn`. The budget needs a unit such as `k` or `nghìn`.
+3. Add meals, press **Tiếp tục**, review the cart and the add-on suggestions, then finish the order.
 
-- PostgreSQL must be initialized before training the recommendation models.
-- BERT NER can be trained independently of the recommendation models.
-- Run the training and backend commands from the `AI/` directory unless paths are configured otherwise.
-- Update PostgreSQL credentials according to your local environment.
-- Do not commit `.env` files, virtual environments, or `node_modules/`.
-- Synthetic training data is intended for development and experimentation.
-- Offline evaluation metrics do not necessarily represent real-world recommendation performance.
+The order is saved in the `orders` table.
+
+## Troubleshooting
+
+| Problem | Cause and fix |
+|---|---|
+| `password authentication failed` | Set `DB_PASSWORD` in this terminal (step 3). |
+| `syntax error at or near "NULLS"` | PostgreSQL is older than 15. |
+| `Không có món chính nào` from `dummy.py` | The menu is empty. Run `menu.py` first. |
+| `unexpected keyword argument 'lowBound'` or `no attribute 'PULP_CBC_CMD'` | PuLP 4 is installed. Run `pip install "pulp<4"`. |
+| `NER model not found at models/ner_model` | Train or copy the model (5.1), and start the backend from the `AI/` folder. |
+| `Không kết nối được máy chủ` on the kiosk | The backend is not running on port 8000. |
+| `Session expired or the server was restarted` | Sessions are kept in memory. Start again from the welcome screen. |
+| The kiosk does not speak | Expected for now: the backend has no text-to-speech endpoint and the screens do not call one. Voice input still works in Chrome and Edge. |
+
+## Before you commit
+
+`AI/models/` and `Database/dummy_users.csv` are generated and are not in `.gitignore`. Do not add them to Git: the NER weights are larger than GitHub's 100 MB file limit.
 
 ## Disclaimer
 
-The user profiles, customer names, and purchase histories contained in the synthetic training data were generated using large language models and predefined simulation rules.
+The customer names, phone numbers and purchase histories are synthetic. They do not represent real people or real KFC customers, and any resemblance is coincidental.
 
-These records do not represent real individuals or actual KFC customers. Any resemblance to real names, individuals, identities, or purchasing behavior is purely coincidental.
-
-This project is developed for academic, educational, and demonstration purposes and is not an official KFC product.
+This project is for academic, educational and demonstration purposes and is not an official KFC product.
